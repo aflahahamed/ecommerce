@@ -1,205 +1,58 @@
 package controllers
 
 import (
-	"context"
 	"errors"
-	"log"
 	"net/http"
-	"time"
 
 	"github.com/aflahahamed/ecommerce/database"
-	"github.com/aflahahamed/ecommerce/models"
+	"github.com/aflahahamed/ecommerce/middleware"
 	"github.com/gin-gonic/gin"
-	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-type Application struct {
-	ProdCollection *mongo.Collection
-	UserCollection *mongo.Collection
-}
-
-func NewApplication(prodCollection, userCollection *mongo.Collection) *Application {
-	return &Application{
-		ProdCollection: prodCollection,
-		UserCollection: userCollection,
-	}
-}
-
 func (app *Application) AddToCart() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		productQueryID := c.Query("id")
-		if productQueryID == "" {
-			log.Println("product id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("product id is empty"))
-			return
-		}
-
-		userQueryID := c.Query("userID")
-		if userQueryID == "" {
-			log.Println("user id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("user id is empty"))
-		}
-
-		productID, err := primitive.ObjectIDFromHex(productQueryID)
-		if err != nil {
-			log.Println(err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-
-		var ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		err = database.AddProductToCart(ctx, app.ProdCollection, app.UserCollection, productID, userQueryID)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(http.StatusInternalServerError, err)
-			return
-		}
-		c.IndentedJSON(200, "Sucessfully added to the cart")
-	}
+	return app.productAction(database.AddProductToCart)
 }
 
 func (app *Application) RemoveItem() gin.HandlerFunc {
-
-	return func(c *gin.Context) {
-		productQueryID := c.Query("id")
-		if productQueryID == "" {
-			log.Println("product id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("product id is empty"))
-			return
-		}
-
-		userQueryID := c.Query("userID")
-		if userQueryID == "" {
-			log.Println("user id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("user id is empty"))
-		}
-
-		productID, err := primitive.ObjectIDFromHex(productQueryID)
-		if err != nil {
-			log.Println(err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-
-		var ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		err = database.RemoveCartItem(ctx, app.ProdCollection, app.UserCollection, productID, userQueryID)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(http.StatusInternalServerError, err)
-			return
-		}
-
-		c.IndentedJSON(200, "Sucessfully removed item")
-
-	}
+	return app.productAction(database.RemoveCartItem)
 }
 
-func (app *Application) GetItemFromCart() gin.HandlerFunc {
+func (app *Application) InstantBuy() gin.HandlerFunc {
+	return app.productAction(database.InstantBuy)
+}
+
+func (app *Application) productAction(action database.ProductAction) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		user_id := c.Query("id")
-		if user_id == "" {
-			c.Header("Content-Type", "application/json")
-			c.JSON(http.StatusNotFound, gin.H{"error": "Invalid id"})
-			c.Abort()
+		product, err := primitive.ObjectIDFromHex(c.Query("id"))
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid product ID"})
 			return
 		}
-
-		usert_id, _ := primitive.ObjectIDFromHex(user_id)
-		var ctx, cancel = context.WithTimeout(context.Background(), 100*time.Second)
+		ctx, cancel := requestContext(c)
 		defer cancel()
-
-		var filledcart models.User
-		err := userCollection.FindOne(ctx, bson.D{primitive.E{Key: "_id", Value: usert_id}}).Decode(filledcart)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(500, "not found")
-			return
-		}
-
-		filter_match := bson.D{{Key: "$match", Value: bson.D{primitive.E{Key: "_id", Value: usert_id}}}}
-		unwind := bson.D{{Key: "$unwind", Value: bson.D{primitive.E{Key: "path", Value: "$usercart"}}}}
-		grouping := bson.D{{Key: "$group", Value: bson.D{primitive.E{Key: "_id", Value: "$_id"}, {Key: "total", Value: bson.D{primitive.E{Key: "$sum", Value: "$usercart.price"}}}}}}
-
-		pointCursor, err := userCollection.Aggregate(ctx, mongo.Pipeline{filter_match, unwind, grouping})
-		if err != nil {
-			log.Panicln(err)
-
-		}
-		var listing []bson.M
-		if err = pointCursor.All(ctx, &listing); err != nil {
-			log.Println(err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-		}
-
-		for _, json := range listing {
-			c.IndentedJSON(200, json["total"])
-			c.IndentedJSON(200, filledcart.UserCart)
-		}
-		ctx.Done()
-
+		respondToCart(c, action(ctx, app.ProdCollection, app.UserCollection, product, middleware.UserID(c)))
 	}
 }
 
 func (app *Application) BuyFromCart() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		userQueryID := c.Query("id")
-		if userQueryID == "" {
-			log.Panic("user id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("User ID is empty"))
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		ctx, cancel := requestContext(c)
 		defer cancel()
-
-		err := database.BuyItemFromCart(ctx, app.UserCollection, app.ProdCollection, userQueryID)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(http.StatusInternalServerError, err)
-			return
-		}
-		c.IndentedJSON(200, "Sucessfully bought from the cart")
+		respondToCart(c, database.BuyItemFromCart(ctx, app.UserCollection, middleware.UserID(c)))
 	}
-
 }
 
-func (app *Application) InstantBuy() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		productQueryID := c.Query("id")
-		if productQueryID == "" {
-			log.Println("product id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("product id is empty"))
-			return
-		}
-
-		userQueryID := c.Query("userID")
-		if userQueryID == "" {
-			log.Println("user id is empty")
-			_ = c.AbortWithError(http.StatusBadRequest, errors.New("user id is empty"))
-		}
-		productID, err := primitive.ObjectIDFromHex(productQueryID)
-		if err != nil {
-			log.Println(err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-
-		var ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		err = database.InstantBuy(ctx, app.ProdCollection, app.UserCollection, productID, userQueryID)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(http.StatusInternalServerError, err)
-			return
-		}
-
-		c.IndentedJSON(200, "Sucessfully placed order for item")
-
+func respondToCart(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, mongo.ErrNoDocuments):
+		c.JSON(http.StatusNotFound, gin.H{"error": "product or account not found"})
+	case errors.Is(err, database.ErrEmptyCart):
+		c.JSON(http.StatusConflict, gin.H{"error": "cart is empty"})
+	case err != nil:
+		c.AbortWithStatus(http.StatusInternalServerError)
+	default:
+		c.JSON(http.StatusOK, gin.H{"message": "success"})
 	}
 }

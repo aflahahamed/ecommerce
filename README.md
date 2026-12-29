@@ -1,118 +1,67 @@
-# ecommerce
+# Ecommerce API
 
-This is a backend of an Ecommerce purely implemented using Golang.
-The database used in MongoDB
+This Go backend uses Gin and MongoDB. It requires Go 1.21 or later and MongoDB 5.0 or later.
 
-## Approach
+## Run locally
 
-The code is written using the following packages:
-
-    github.com/dgrijalva/jwt-go v3.2.0+incompatible
-    github.com/gin-gonic/gin v1.8.1
-    github.com/go-playground/validator/v10 v10.11.1
-    go.mongodb.org/mongo-driver v1.10.2
-    golang.org/x/crypto v0.0.0-20220622213112-05595931fe9d
-
-## How to run the program
-
-- to run the program we need to run the docker-compose yaml which will setup a local mongodb server in the local container. To run the it use the following command:
-  `docker-compose up -d`
-  This will setup the mongo server in the standard 27017 port
-- To run the main program just run the main file using the command
-  `go run main.go`
-  This will run the Program in `8000` port
-- use Postman app to test the commands with the required payloads
-
-## Endpoints
-
-- Sign Up (Post request)
-  URL: `http://localhost:8000/users/signup`
-
-```
-{
-"first_name": "aflah",
-"last_name": "ahamed",
-"email": "aflah@test.com",
-"password": "aflahaflah",
-"phone": "+91740654657"
-}
+```sh
+docker compose up -d
+export SECRET_KEY="$(openssl rand -hex 32)"
+go run .
 ```
 
-- Log In (Post request)
-  URL:`http://localhost:8000/users/login`
+The API listens on port 8000. Set `PORT` or `MONGODB_URI` to override the local defaults. Keep the same signing key across restarts to preserve existing sessions. Startup creates unique indexes for email and phone. Resolve duplicate values in existing user records before starting.
 
-```
-{
-"email":"aflah@test.com",
-"password":"aflahaflah"
-}
-```
+## Authentication
 
-- Add Product (Post Request)
-  URL:`http://localhost:8000/admin/addproduct`
+Sign up and log in at `http://localhost:8000`.
 
-```
-{
-"product_name": "ASUS laptop",
-"price": 50000,
-"rating": 7,
-"image": "asus.png"
-}
+```sh
+curl -X POST http://localhost:8000/users/signup -H 'Content-Type: application/json' \
+  -d '{"first_name":"Aflah","last_name":"Ahamed","email":"aflah@test.com","password":"aflahaflah","phone":"+91740654657"}'
+
+curl -X POST http://localhost:8000/users/login -H 'Content-Type: application/json' \
+  -d '{"email":"aflah@test.com","password":"aflahaflah"}'
 ```
 
-- All products view (Get request)
-  URL:`http://localhost:8000/users/productview`
+Signup returns a `user_id`. Login returns the ID and a signed access token valid for 24 hours. Log in again after expiry or after upgrading from the previous token format.
 
-- Regex (Get request)
-  URL:`http://localhost:8000/users/search?name=asus`
+All other routes require `Authorization: Bearer <token>`. The legacy `token` header also works. Missing or invalid tokens return 401. The API uses the token owner for cart, address and order operations and ignores client-supplied user IDs.
 
-- Add to cart (Get request)
-  URL:`http://localhost:8000/addtocart?id=xxx_product_idxxx&userID=xxxuser_idxxx`
+To enable product creation, set `ADMIN_USER_ID` to the chosen account's `user_id` and restart the server. Other accounts receive 403.
 
-\*Remove from cart (Get request)
-URL:`http://localhost:8000/removeitem?id=xxx_product_idxxx&userID=xxxuser_idxxx`
-
-- Add adress (Post request)
-  URL:`http://localhost:8000/addaddress?id=xxxuser_idxxx`
-
-```
-{
-"house_name": "black house",
-"street_name": "8th cross street",
-"city_name": "mangalore",
-"pin_code": "54564186"
-}
+```sh
+curl http://localhost:8000/users/productview -H "Authorization: Bearer $TOKEN"
 ```
 
-- Edit work address (Put request)
-  URL:`http://localhost:8000/editworkaddress?id=xxxuser_idxxx`
+## Protected endpoints
 
+| Method | Path | Input |
+| --- | --- | --- |
+| POST | /admin/addproduct | Product JSON |
+| GET | /users/productview | Lists products |
+| GET | /users/search?name=asus | Case-insensitive substring |
+| GET | /addtocart?id=PRODUCT_ID | Product ID |
+| GET | /removeitem?id=PRODUCT_ID | Product ID |
+| POST | /addaddress | Address JSON, home first and work second |
+| PUT | /edithomeaddress | Address JSON |
+| PUT | /editworkaddress | Address JSON |
+| GET | /deleteaddresses | Clears both addresses |
+| GET | /cartcheckout | Orders and clears the cart |
+| GET | /instantbuy?id=PRODUCT_ID | Orders one product |
+
+Use the returned `Product_ID` for cart and purchase requests.
+
+Product JSON
+
+```json
+{"product_name":"ASUS laptop","price":50000,"rating":7,"image":"asus.png"}
 ```
-{
-"house_name": "blue house",
-"street_name": "Bakers street",
-"city_name": "udupi",
-"pin_code": "58568"
-}
+
+Address JSON
+
+```json
+{"house_name":"Black house","street_name":"8th cross street","city_name":"Mangalore","pin_code":"54564186"}
 ```
 
-- Edit Home address (Put request)
-  URL:`http://localhost:8000/editworkaddress?id=xxxuser_idxxx`
-
-```
-{
-"house_name": "White house",
-"street_name": "MG street",
-"city_name": "Bangalore",
-"pin_code": "58568"
-}
-```
-
-- Delete both address (Get request)
-  URL:`http://localhost:8000/deleteaddresses?id=xxxuser_idxxx`
-
-- Cart checkout (Get request)
-  URL:`http://localhost:8000/cartcheckout?id=xxxuser_idxxx`
-
-- Instant checkout (Getrequest)
-  URL:`http://localhost:8000/instantbuy?userID=xxxuser_idxxx&id=xxx_product_idxxx`
+Run `go test ./...` to check route authentication without MongoDB.

@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"errors"
-	"log"
 	"time"
 
 	"github.com/aflahahamed/ecommerce/models"
@@ -12,166 +11,76 @@ import (
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
-var (
-	ErrCantFindProduct    = errors.New("Cant find the product")
-	ErrCantDecodeProducts = errors.New("cant find the product")
-	ErrUserIdIsNotValid   = errors.New("user not valid")
-	ErrCantUpdateUser     = errors.New("Cant add this product to the cart")
-	ErrCantRemoveItemCart = errors.New("cannot remove this item from cart")
-	ErrCantGetItem        = errors.New("unable to get item from cart")
-	ErrCantBuyCartItem    = errors.New("cannot update the purchase")
-)
+var ErrEmptyCart = errors.New("cart is empty")
 
-func AddProductToCart(ctx context.Context, prodCollection *mongo.Collection, userCollection *mongo.Collection, productID primitive.ObjectID, userID string) error {
+type ProductAction func(context.Context, *mongo.Collection, *mongo.Collection, primitive.ObjectID, primitive.ObjectID) error
 
-	var productcart models.ProductUser
-	err := prodCollection.FindOne(ctx, bson.M{"_id": productID}).Decode(&productcart)
-	if err != nil {
-		log.Println(err)
-		return ErrCantFindProduct
+func updateUser(ctx context.Context, users *mongo.Collection, id primitive.ObjectID, update any) error {
+	result, err := users.UpdateOne(ctx, bson.M{"_id": id}, update)
+	if err == nil && result.MatchedCount == 0 {
+		return mongo.ErrNoDocuments
 	}
-
-	id, err := primitive.ObjectIDFromHex(userID)
-	if err != nil {
-		log.Println(err)
-		return ErrUserIdIsNotValid
-	}
-
-	filter := bson.D{primitive.E{Key: "_id", Value: id}}
-	update := bson.D{{Key: "$push", Value: bson.D{primitive.E{Key: "usercart", Value: bson.D{{Key: "$set", Value: productcart}}}}}}
-	_, err = userCollection.UpdateOne(ctx, filter, update)
-	if err != nil {
-		return ErrCantUpdateUser
-	}
-	return nil
+	return err
 }
 
-func RemoveCartItem(ctx context.Context, prodCollection, userCollection *mongo.Collection, productID primitive.ObjectID, userID string) error {
-	id, err := primitive.ObjectIDFromHex(userID)
-	if err != nil {
-		log.Println(err)
-		return ErrUserIdIsNotValid
+func AddProductToCart(ctx context.Context, products, users *mongo.Collection, productID, userID primitive.ObjectID) error {
+	var item models.ProductUser
+	if err := products.FindOne(ctx, bson.M{"_id": productID}).Decode(&item); err != nil {
+		return err
 	}
-
-	filter := bson.D{primitive.E{Key: "_id", Value: id}}
-	update := bson.M{"$pull": bson.M{"usercart": bson.M{"_id": productID}}}
-	_, err = userCollection.UpdateMany(ctx, filter, update)
-	if err != nil {
-		log.Println(err)
-		return ErrCantRemoveItemCart
-	}
-	return nil
+	return updateUser(ctx, users, userID, bson.M{"$push": bson.M{"usercart": item}})
 }
 
-func BuyItemFromCart(ctx context.Context, userCollection, prodCollection *mongo.Collection, userID string) error {
-	//fetch cart of the user
-	id, err := primitive.ObjectIDFromHex(userID)
-	if err != nil {
-		log.Println(err)
-		return ErrUserIdIsNotValid
-	}
-	var getcartitems models.User
-	var ordercart models.Order
-
-	ordercart.Order_ID = primitive.NewObjectID()
-	ordercart.Ordered_At = time.Now()
-	ordercart.Order_Cart = make([]models.ProductUser, 0)
-	ordercart.Payment_Method.COD = true
-	//find the sum of  cart total by aggregation in mongodb
-	unwind := bson.D{{Key: "$unwind", Value: bson.D{primitive.E{Key: "path", Value: "$usercart"}}}}
-	grouping := bson.D{{Key: "$group", Value: bson.D{primitive.E{Key: "_id", Value: "$_id"}, {Key: "total", Value: bson.D{primitive.E{Key: "$sum", Value: "$usercart.price"}}}}}}
-
-	currentresults, err := userCollection.Aggregate(ctx, mongo.Pipeline{unwind, grouping})
-	if err != nil {
-		log.Panicln(err)
-	}
-	ctx.Done()
-	//create an order with items
-	var getusercart []bson.M
-	err = currentresults.All(ctx, &getusercart)
-	if err != nil {
-		log.Panicln(err)
-	}
-	var total_price int32
-	for _, user_item := range getusercart {
-		price := user_item["total"]
-		total_price = price.(int32)
-	}
-	ordercart.Price = int(total_price)
-
-	//updating the user struct order_status field
-	filter := bson.D{primitive.E{Key: "_id", Value: id}}
-	update := bson.D{{Key: "$push", Value: bson.D{primitive.E{Key: "orders", Value: ordercart}}}}
-	_, err = userCollection.UpdateMany(ctx, filter, update)
-	if err != nil {
-		log.Println(err)
-	}
-
-	//adding order items to order_status field in user struct
-	err = userCollection.FindOne(ctx, bson.D{primitive.E{Key: "_id", Value: id}}).Decode(&getcartitems)
-	if err != nil {
-		log.Panicln(err)
-	}
-	filter2 := bson.D{primitive.E{Key: "_id", Value: id}}
-	update2 := bson.M{"$push": bson.M{"orders.$[].order_list": bson.M{"$each": getcartitems.UserCart}}}
-	_, err = userCollection.UpdateOne(ctx, filter2, update2)
-	if err != nil {
-		log.Println(err)
-		return err
-	}
-
-	//empty the cart
-	usercart_empty := make([]models.ProductUser, 0)
-	filter3 := bson.D{primitive.E{Key: "_id", Value: id}}
-	update3 := bson.D{{Key: "$set", Value: bson.D{primitive.E{Key: "usercart", Value: usercart_empty}}}}
-	_, err = userCollection.UpdateOne(ctx, filter3, update3)
-	if err != nil {
-		log.Println(err)
-		return ErrCantBuyCartItem
-	}
-	return nil
-
+// Earlier carts wrapped the product in a literal "$set" field.
+func cartProduct() bson.M {
+	legacy := bson.M{"$getField": bson.M{"field": bson.M{"$literal": "$set"}, "input": "$$item"}}
+	return bson.M{"$ifNull": bson.A{legacy, "$$item"}}
 }
 
-func InstantBuy(ctx context.Context, prodCollection, userCollection *mongo.Collection, productID primitive.ObjectID, userID string) error {
-	id, err := primitive.ObjectIDFromHex(userID)
-	if err != nil {
-		log.Println(err)
-		return ErrUserIdIsNotValid
+func RemoveCartItem(ctx context.Context, _ *mongo.Collection, users *mongo.Collection, productID, userID primitive.ObjectID) error {
+	itemID := bson.M{"$getField": bson.M{"field": "_id", "input": cartProduct()}}
+	keep := bson.M{"$filter": bson.M{
+		"input": "$usercart",
+		"as":    "item",
+		"cond":  bson.M{"$ne": bson.A{itemID, productID}},
+	}}
+	return updateUser(ctx, users, userID, mongo.Pipeline{{{Key: "$set", Value: bson.M{"usercart": keep}}}})
+}
+
+func BuyItemFromCart(ctx context.Context, users *mongo.Collection, userID primitive.ObjectID) error {
+	// Resolve legacy entries and calculate the total from the same cart snapshot.
+	items := bson.M{"$map": bson.M{"input": "$usercart", "as": "item", "in": cartProduct()}}
+	prices := bson.M{"$map": bson.M{"input": items, "in": "$$this.price"}}
+	order := bson.M{
+		"_id":            primitive.NewObjectID(),
+		"ordered_at":     time.Now(),
+		"payment_method": models.Payment{COD: true},
+		"discount":       0,
+		"order_list":     items,
+		"total_price":    bson.M{"$sum": prices},
 	}
-
-	var product_details models.ProductUser
-	var orders_details models.Order
-
-	orders_details.Order_ID = primitive.NewObjectID()
-	orders_details.Ordered_At = time.Now()
-	orders_details.Order_Cart = make([]models.ProductUser, 0)
-	orders_details.Payment_Method.COD = true
-	err = prodCollection.FindOne(ctx, bson.D{primitive.E{Key: "_id", Value: productID}}).Decode(&product_details)
-	if err != nil {
-		log.Println(err)
-		return ErrCantDecodeProducts
+	update := mongo.Pipeline{{{Key: "$set", Value: bson.M{
+		"orders":   bson.M{"$concatArrays": bson.A{bson.M{"$ifNull": bson.A{"$orders", bson.A{}}}, bson.A{order}}},
+		"usercart": bson.A{},
+	}}}}
+	result, err := users.UpdateOne(ctx, bson.M{"_id": userID, "usercart.0": bson.M{"$exists": true}}, update)
+	if err == nil && result.MatchedCount == 0 {
+		return ErrEmptyCart
 	}
+	return err
+}
 
-	orders_details.Price = product_details.Price
-
-	//adding order items to order_status field in user struct
-	filter := bson.D{primitive.E{Key: "_id", Value: id}}
-	update := bson.D{{Key: "$push", Value: bson.D{primitive.E{Key: "orders", Value: orders_details}}}}
-	_, err = userCollection.UpdateOne(ctx, filter, update)
-	if err != nil {
-		log.Println(err)
+func InstantBuy(ctx context.Context, products, users *mongo.Collection, productID, userID primitive.ObjectID) error {
+	var item models.ProductUser
+	if err := products.FindOne(ctx, bson.M{"_id": productID}).Decode(&item); err != nil {
 		return err
 	}
-
-	//adding items in order cart
-	filter2 := bson.D{primitive.E{Key: "_id", Value: id}}
-	update2 := bson.M{"$push": bson.M{"orders.$[].order_list": product_details}}
-	_, err = userCollection.UpdateOne(ctx, filter2, update2)
-	if err != nil {
-		log.Println(err)
-		return err
+	order := models.Order{
+		Order_ID:       primitive.NewObjectID(),
+		Ordered_At:     time.Now(),
+		Order_Cart:     []models.ProductUser{item},
+		Price:          item.Price,
+		Payment_Method: models.Payment{COD: true},
 	}
-
-	return nil
+	return updateUser(ctx, users, userID, bson.M{"$push": bson.M{"orders": order}})
 }

@@ -10,14 +10,14 @@ type User struct {
 	ID              primitive.ObjectID `json:"_id" bson:"_id"`
 	First_Name      *string            `json:"first_name" validate:"required,min=2,max=30"`
 	Last_Name       *string            `json:"last_name" validate:"required,min=2,max=30"`
-	Password        *string            `json:"password" validate:"required,min=6"`
+	Password        *string            `json:"-" validate:"required,min=6"`
 	Email           *string            `json:"email" validate:"required"`
 	Phone           *string            `json:"phone" validate:"required"`
-	Token           *string            `json:"token"`
-	RefreshToken    *string            `json:"refreshtoken"`
+	Token           *string            `json:"-"`
+	RefreshToken    *string            `json:"-"`
 	Created_At      time.Time          `json:"created_at"`
 	Updated_At      time.Time          `json:"updated_at"`
-	User_ID         string             `json:"user_id"`
+	User_ID         string             `json:"user_id" bson:"user_id"`
 	UserCart        []ProductUser      `json:"usercart" bson:"usercart"`
 	Address_Details []Address          `json:"address" bson:"address"`
 	Order_Status    []Order            `json:"orders" bson:"orders"`
@@ -25,8 +25,8 @@ type User struct {
 
 type Product struct {
 	Product_ID   primitive.ObjectID `bson:"_id"`
-	Product_Name *string            `json:"product_name"`
-	Price        *uint64            `json:"price"`
+	Product_Name *string            `json:"product_name" bson:"product_name" validate:"required"`
+	Price        *uint64            `json:"price" validate:"required,gt=0,lte=9223372036854775807"`
 	Rating       *uint8             `json:"rating"`
 	Image        *string            `json:"image"`
 }
@@ -41,10 +41,10 @@ type ProductUser struct {
 
 type Address struct {
 	Address_ID primitive.ObjectID `bson:"_id"`
-	House      *string            `json:"house_name" bson:"house_name"`
-	Street     *string            `json:"street_name" bson:"street_name"`
-	City       *string            `json:"city_name" bson:"city_name"`
-	Pincode    *string            `json:"pin_code" bson:"pin_code"`
+	House      *string            `json:"house_name" bson:"house_name" validate:"required"`
+	Street     *string            `json:"street_name" bson:"street_name" validate:"required"`
+	City       *string            `json:"city_name" bson:"city_name" validate:"required"`
+	Pincode    *string            `json:"pin_code" bson:"pin_code" validate:"required"`
 }
 
 type Order struct {

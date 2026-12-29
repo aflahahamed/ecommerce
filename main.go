@@ -15,10 +15,16 @@ func main() {
 	if port == "" {
 		port = "8000"
 	}
-	app := controllers.NewApplication(database.ProductData(database.Client, "Product"), database.UserData(database.Client, "Users"))
+	if os.Getenv("SECRET_KEY") == "" {
+		log.Fatal("SECRET_KEY is required")
+	}
+	client := database.DBSet()
+	app := controllers.NewApplication(database.ProductData(client, "Product"), database.UserData(client, "Users"))
 
-	router := gin.New()
-	router.Use(gin.Logger())
+	router := gin.Default()
+	if err := app.EnsureIndexes(); err != nil {
+		log.Fatal(err)
+	}
 	routes.UserRoutes(router, app)
 	log.Fatal(router.Run(":" + port))
 }
