@@ -2,220 +2,184 @@ package controllers
 
 import (
 	"context"
-	"log"
+	"errors"
 	"net/http"
+	"regexp"
+	"strings"
 	"time"
 
-	"github.com/aflahahamed/ecommerce/database"
 	"github.com/aflahahamed/ecommerce/models"
-	token "github.com/aflahahamed/ecommerce/tokens"
+	"github.com/aflahahamed/ecommerce/tokens"
 	"github.com/gin-gonic/gin"
 	"github.com/go-playground/validator/v10"
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 )
 
-var userCollection *mongo.Collection = database.UserData(database.Client, "Users")
-var productCollection *mongo.Collection = database.ProductData(database.Client, "Product")
+type Application struct {
+	ProdCollection *mongo.Collection
+	UserCollection *mongo.Collection
+}
+
+func NewApplication(products, users *mongo.Collection) *Application {
+	return &Application{ProdCollection: products, UserCollection: users}
+}
+
+func (app *Application) EnsureIndexes() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, field := range []string{"email", "phone"} {
+		_, err := app.UserCollection.Indexes().CreateOne(ctx, mongo.IndexModel{
+			Keys: bson.D{{Key: field, Value: 1}}, Options: options.Index().SetUnique(true).SetSparse(true),
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 var validate = validator.New()
 
-func HashPassword(password string) string {
-	bytes, err := bcrypt.GenerateFromPassword([]byte(password), 14)
-	if err != nil {
-		log.Panic(err)
+func bind(c *gin.Context, input any) bool {
+	if c.ShouldBindJSON(input) != nil || validate.Struct(input) != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request body"})
+		return false
 	}
-	return string(bytes)
+	return true
 }
 
-func VerifyPassword(userPassword string, givenPassword string) (bool, string) {
-	err := bcrypt.CompareHashAndPassword([]byte(givenPassword), []byte(userPassword))
-	valid := true
-	msg := ""
-	if err != nil {
-		msg = "Login or password incorrrect"
-		valid = false
-	}
-	return valid, msg
+func requestContext(c *gin.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(c.Request.Context(), 10*time.Second)
 }
 
-func SignUp() gin.HandlerFunc {
+type credentials struct {
+	Email    string `json:"email" validate:"required,email"`
+	Password string `json:"password" validate:"required"`
+}
+
+func (app *Application) SignUp() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		var input struct {
+			credentials
+			FirstName string `json:"first_name" validate:"required,min=2,max=30"`
+			LastName  string `json:"last_name" validate:"required,min=2,max=30"`
+			Phone     string `json:"phone" validate:"required"`
+		}
+		if !bind(c, &input) {
+			return
+		}
+		if len(input.Password) < 6 || len(input.Password) > 72 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "password must be 6 to 72 bytes"})
+			return
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(input.Password), bcrypt.DefaultCost)
+		if err != nil {
+			c.AbortWithStatus(500)
+			return
+		}
+		password := string(hash)
+		id := primitive.NewObjectID()
+		now := time.Now()
+		user := models.User{
+			ID: id, User_ID: id.Hex(),
+			First_Name: &input.FirstName, Last_Name: &input.LastName,
+			Phone: &input.Phone, Email: &input.Email, Password: &password,
+			Created_At: now, Updated_At: now,
+			UserCart:        []models.ProductUser{},
+			Address_Details: []models.Address{},
+			Order_Status:    []models.Order{},
+		}
+		ctx, cancel := requestContext(c)
 		defer cancel()
+		_, err = app.UserCollection.InsertOne(ctx, user)
+		if mongo.IsDuplicateKeyError(err) {
+			c.JSON(http.StatusConflict, gin.H{"error": "email or phone already registered"})
+			return
+		}
+		if err != nil {
+			c.AbortWithStatus(500)
+			return
+		}
+		c.JSON(http.StatusCreated, gin.H{"user_id": id.Hex()})
+	}
+}
 
+func (app *Application) Login() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		var input credentials
+		if !bind(c, &input) {
+			return
+		}
+		ctx, cancel := requestContext(c)
+		defer cancel()
 		var user models.User
-		if err := c.BindJSON(&user); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err})
+		err := app.UserCollection.FindOne(ctx, bson.M{"email": input.Email}, options.FindOne().SetProjection(bson.M{"password": 1})).Decode(&user)
+		if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+			c.AbortWithStatus(500)
 			return
 		}
-
-		validationErr := validate.Struct(user)
-		if validationErr != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": validationErr})
+		if user.Password == nil || bcrypt.CompareHashAndPassword([]byte(*user.Password), []byte(input.Password)) != nil {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid email or password"})
 			return
 		}
-		count, err := userCollection.CountDocuments(ctx, bson.M{"email": user.Email})
+		access, err := tokens.Generate(user.ID)
 		if err != nil {
-			log.Panic(err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err})
+			c.AbortWithStatus(500)
 			return
 		}
-
-		if count > 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "user already exists"})
-		}
-		count, err = userCollection.CountDocuments(ctx, bson.M{"phone": user.Phone})
-		if err != nil {
-			log.Panic(err)
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err})
-		}
-		if count > 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "this phone number already exists"})
-			return
-		}
-		password := HashPassword(*user.Password)
-		user.Password = &password
-		user.Created_At, _ = time.Parse(time.RFC3339, time.Now().Format(time.RFC3339))
-		user.Updated_At, _ = time.Parse(time.RFC3339, time.Now().Format(time.RFC3339))
-		user.ID = primitive.NewObjectID()
-		user.User_ID = user.ID.Hex()
-		token, refreshToken, _ := token.TokenGenerator(*user.Email, *user.First_Name, *user.Last_Name, user.User_ID)
-		user.Token = &token
-		user.RefreshToken = &refreshToken
-		user.UserCart = make([]models.ProductUser, 0)
-		user.Address_Details = make([]models.Address, 0)
-		user.Order_Status = make([]models.Order, 0)
-		_, inserter := userCollection.InsertOne(ctx, user)
-		if inserter != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "the user did not get created"})
-			return
-		}
-		c.JSON(http.StatusCreated, "successfully signed in!")
+		c.Header("Cache-Control", "no-store")
+		c.JSON(http.StatusOK, gin.H{"token": access, "user_id": user.ID.Hex()})
 	}
 }
 
-func Login() gin.HandlerFunc {
+func (app *Application) ProductViewerAdmin() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+		var product models.Product
+		if !bind(c, &product) {
+			return
+		}
+		product.Product_ID = primitive.NewObjectID()
+		ctx, cancel := requestContext(c)
 		defer cancel()
-
-		var user models.User
-		if err := c.BindJSON(&user); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err})
+		if _, err := app.ProdCollection.InsertOne(ctx, product); err != nil {
+			c.AbortWithStatus(500)
 			return
 		}
-		var foundUser models.User
-		err := userCollection.FindOne(ctx, bson.M{"email": user.Email}).Decode(&foundUser)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "the login pass or user incorrcet"})
-			return
-		}
-		PasswordIsValid, msg := VerifyPassword(*user.Password, *foundUser.Password)
-		defer cancel()
-		if !PasswordIsValid {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "Login or password incorrrect"})
-			log.Println(msg)
-			return
-		}
-		signedToken, refreshToken, err := token.TokenGenerator(*foundUser.Email, *foundUser.First_Name, *foundUser.Last_Name, foundUser.User_ID)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "the token was not generated"})
-			return
-		}
-		defer cancel()
-		token.UpdateAllTokens(signedToken, refreshToken, foundUser.User_ID)
-
-		c.JSON(http.StatusFound, foundUser)
+		c.JSON(http.StatusCreated, product)
 	}
 }
 
-func ProductViewerAdmin() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var ctx, cancel = context.WithTimeout(context.Background(), 100*time.Second)
-		var products models.Product
-		defer cancel()
-		if err := c.BindJSON(&products); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		products.Product_ID = primitive.NewObjectID()
-		_, anyerr := productCollection.InsertOne(ctx, products)
-		if anyerr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "not inserted"})
-			return
-		}
-		defer cancel()
-		c.JSON(http.StatusOK, "Sucessfully added")
+func (app *Application) SearchProduct() gin.HandlerFunc {
+	return func(c *gin.Context) { app.products(c, bson.M{}) }
+}
 
+func (app *Application) SearchProductByQuery() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		name := strings.TrimSpace(c.Query("name"))
+		if name == "" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "name is required"})
+			return
+		}
+		app.products(c, bson.M{"product_name": primitive.Regex{Pattern: regexp.QuoteMeta(name), Options: "i"}})
 	}
 }
 
-func SearchProduct() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var productlist []models.Product
-		var ctx, cancel = context.WithTimeout(context.Background(), 100*time.Second)
-
-		defer cancel()
-		cursor, err := productCollection.Find(ctx, bson.D{{}})
-		if err != nil {
-			c.IndentedJSON(http.StatusInternalServerError, "something went wrong, please try again later")
-			return
-		}
-
-		err = cursor.All(ctx, &productlist)
-		if err != nil {
-			log.Println(err)
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
-		}
-
-		defer cursor.Close(ctx)
-		if err = cursor.Err(); err != nil {
-			log.Println(err)
-			c.IndentedJSON(400, "Invalid")
-			return
-		}
-		defer cancel()
-		c.IndentedJSON(200, productlist)
+func (app *Application) products(c *gin.Context, filter bson.M) {
+	ctx, cancel := requestContext(c)
+	defer cancel()
+	cursor, err := app.ProdCollection.Find(ctx, filter)
+	if err != nil {
+		c.AbortWithStatus(500)
+		return
 	}
-}
-
-func SearchProductByQuery() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		var searchProducts []models.Product
-		queryParam := c.Query("name")
-
-		if queryParam == "" {
-			log.Println("query is empty")
-			c.Header("Content-Type", "application/json")
-			c.JSON(http.StatusNotFound, gin.H{"error": "invalid search index"})
-			return
-		}
-
-		var ctx, cancel = context.WithTimeout(context.Background(), 100*time.Second)
-		defer cancel()
-
-		searchQueryDb, err := productCollection.Find(ctx, bson.M{"product_name": bson.M{"$regex": queryParam}})
-		if err != nil {
-			c.IndentedJSON(400, "something went wrong")
-			return
-		}
-		err = searchQueryDb.All(ctx, &searchProducts)
-		if err != nil {
-			log.Println(err)
-			c.IndentedJSON(400, "invalid")
-			return
-		}
-		defer searchQueryDb.Close(ctx)
-
-		if err := searchQueryDb.Err(); err != nil {
-			log.Println(err)
-			c.IndentedJSON(400, "invalid requets")
-			return
-		}
-		defer cancel()
-		c.IndentedJSON(200, searchProducts)
+	products := []models.Product{}
+	if err = cursor.All(ctx, &products); err != nil {
+		c.AbortWithStatus(500)
+		return
 	}
+	c.JSON(http.StatusOK, products)
 }

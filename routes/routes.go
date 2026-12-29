@@ -2,21 +2,23 @@ package routes
 
 import (
 	"github.com/aflahahamed/ecommerce/controllers"
+	"github.com/aflahahamed/ecommerce/middleware"
 	"github.com/gin-gonic/gin"
 )
 
 func UserRoutes(incomingRoutes *gin.Engine, app *controllers.Application) {
-	incomingRoutes.POST("/users/signup", controllers.SignUp())
-	incomingRoutes.POST("/users/login", controllers.Login())
-	incomingRoutes.POST("/admin/addproduct", controllers.ProductViewerAdmin())
-	incomingRoutes.GET("/users/productview", controllers.SearchProduct())
-	incomingRoutes.GET("/users/search", controllers.SearchProductByQuery())
-	incomingRoutes.GET("/addtocart", app.AddToCart())
-	incomingRoutes.GET("/removeitem", app.RemoveItem())
-	incomingRoutes.POST("/addaddress", controllers.AddAddress())
-	incomingRoutes.PUT("/edithomeaddress", controllers.EditHomeAddress())
-	incomingRoutes.PUT("/editworkaddress", controllers.EditWorkAddress())
-	incomingRoutes.GET("/deleteaddresses", controllers.DeleteAddress())
-	incomingRoutes.GET("/cartcheckout", app.BuyFromCart())
-	incomingRoutes.GET("/instantbuy", app.InstantBuy())
+	incomingRoutes.POST("/users/signup", app.SignUp())
+	incomingRoutes.POST("/users/login", app.Login())
+	protected := incomingRoutes.Group("/", middleware.Authentication())
+	protected.POST("/admin/addproduct", middleware.RequireAdmin, app.ProductViewerAdmin())
+	protected.GET("/users/productview", app.SearchProduct())
+	protected.GET("/users/search", app.SearchProductByQuery())
+	protected.GET("/addtocart", app.AddToCart())
+	protected.GET("/removeitem", app.RemoveItem())
+	protected.POST("/addaddress", app.AddAddress())
+	protected.PUT("/edithomeaddress", app.EditHomeAddress())
+	protected.PUT("/editworkaddress", app.EditWorkAddress())
+	protected.GET("/deleteaddresses", app.DeleteAddress())
+	protected.GET("/cartcheckout", app.BuyFromCart())
+	protected.GET("/instantbuy", app.InstantBuy())
 }
